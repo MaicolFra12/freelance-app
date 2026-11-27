@@ -368,10 +368,15 @@ async function analizarTicketInterno(usuarioId: number, f: FormData) {
   if (!tipos.includes(archivo.type)) throw new Error("Formato no admitido. Usa JPG, PNG, WEBP o PDF.");
 
   const buffer = Buffer.from(await archivo.arrayBuffer());
-  const carpeta = path.join(process.cwd(), "uploads");
-  await mkdir(carpeta, { recursive: true });
-  const nombre = `${usuarioId}-${Date.now()}-${archivo.name.replace(/[^\w.-]/g, "_")}`;
-  await writeFile(path.join(carpeta, nombre), buffer);
+  // En local se guarda una copia del ticket en /uploads. En Vercel el disco no es
+  // permanente (se borra en cada reinicio), así que allí solo se guardan los datos leídos.
+  let nombre = "";
+  if (!process.env.VERCEL) {
+    const carpeta = path.join(process.cwd(), "uploads");
+    await mkdir(carpeta, { recursive: true });
+    nombre = `${usuarioId}-${Date.now()}-${archivo.name.replace(/[^\w.-]/g, "_")}`;
+    await writeFile(path.join(carpeta, nombre), buffer);
+  }
 
   const { runId, datos } = await leerGasto(buffer.toString("base64"), archivo.type, archivo.name, usuarioId);
   return { runId, datos, archivo: nombre };

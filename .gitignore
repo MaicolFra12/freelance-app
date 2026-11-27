@@ -4,3 +4,8 @@ node_modules
 prisma/*.db
 prisma/*.db-journal
 uploads
+.neon
+.env.local
+.DS_Store
+*.tsbuildinfo
+.vercel

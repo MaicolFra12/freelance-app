@@ -1,13 +1,15 @@
-// Esquema de datos de Faro. SQLite guarda todo en un único archivo local.
-// Los estados se guardan como texto porque SQLite no admite enums.
+// Esquema de datos de Faro. La base de datos es Postgres (Neon).
+// DATABASE_URL: conexión con pooling (la usa la app). DIRECT_URL: conexión directa (para crear las tablas).
+// Los estados se guardan como texto (heredado de la primera versión en SQLite).
 
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
-  provider = "sqlite"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 // ── Cuentas ─────────────────────────────────────────────────
@@ -197,7 +199,7 @@ model Gasto {
   deducible       Boolean   @default(true) // ¿Cuenta como gasto de la actividad en el IRPF?
   justificante    String    @default("FACTURA") // FACTURA (con tus datos) | TICKET (sin tus datos)
   pctIvaDeducible Float     @default(100) // 100 normal · 50 turismos · 0 tickets sin tus datos o atenciones a clientes
-  archivo         String    @default("") // Ruta del ticket guardado en /uploads
+  archivo         String    @default("") // Ticket guardado en /uploads (solo en local; vacío en Vercel)
   proyectoId      Int?
   proyecto        Proyecto? @relation(fields: [proyectoId], references: [id])
   aiRunId         Int?
