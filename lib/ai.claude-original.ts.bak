@@ -1,0 +1,189 @@
+import Anthropic from "@anthropic-ai/sdk";
+import { db } from "./db";
+import { CATEGORIAS_GASTO } from "./fiscal";
+
+// ─────────────────────────────────────────────────────────────
+// Cómo funciona (en sencillo):
+// le damos a Claude una "plantilla" (herramienta) con los huecos que
+// queremos rellenar, y le obligamos a usarla. Así siempre devuelve
+// datos con la misma forma, en vez de texto libre que habría que adivinar.
+// ─────────────────────────────────────────────────────────────
+
+const MODELO = process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
+
+function cliente() {
+  if (!process.env.ANTHROPIC_API_KEY) {
+    throw new Error("Falta ANTHROPIC_API_KEY en el archivo .env. Añádela y reinicia la app.");
+  }
+  return new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+}
+
+// Versiones de los prompts. Para iterar en el TFM, añade una versión nueva
+// (gasto-v2...) y cambia VERSION_ACTIVA: el registro de IA guarda cuál se usó.
+const PROMPTS_GASTO: Record<string, string> = {
+  "gasto-v1": `Eres un asistente contable para autónomos en España.
+Recibirás la imagen o el PDF de un ticket o factura de gasto.
+Extrae los datos con la herramienta registrar_gasto.
+Reglas:
+- Si un dato no aparece, deja el campo vacío o en 0; no inventes.
+- La base imponible es el importe sin IVA. Si solo aparece el total, calcula la base con el tipo de IVA visible.
+- Fechas en formato AAAA-MM-DD.
+- Elige la categoría más adecuada de la lista.
+- "deducible" es false si parece un gasto personal (ropa, ocio, supermercado sin relación con la actividad).
+- En "confianza" indica de 0 a 1 lo seguro que estás de la lectura global.`,
+};
+
+const PROMPTS_PRESUPUESTO: Record<string, string> = {
+  "presupuesto-v1": `Eres un asistente que prepara presupuestos para un profesional freelance en España.
+Recibirás el mensaje de un cliente (por ejemplo, un email) y el catálogo y tarifa del freelance.
+Propón un presupuesto con la herramienta crear_presupuesto.
+Reglas:
+- Divide el trabajo en partidas claras, entendibles por el cliente.
+- Usa los precios del catálogo cuando encajen; si no, estima horas por la tarifa por hora.
+- Las cantidades son unidades u horas; los precios, sin IVA.
+- En "supuestos" anota lo que has dado por hecho y lo que habría que confirmar con el cliente.
+- No inventes datos del cliente que no aparezcan en el mensaje.`,
+};
+
+export const VERSION_GASTO = "gasto-v1";
+export const VERSION_PRESUPUESTO = "presupuesto-v1";
+
+const herramientaGasto: Anthropic.Tool = {
+  name: "registrar_gasto",
+  description: "Registra los datos extraídos de un ticket o factura de gasto.",
+  input_schema: {
+    type: "object",
+    properties: {
+      proveedor: { type: "string" },
+      nifProveedor: { type: "string" },
+      fecha: { type: "string", description: "AAAA-MM-DD" },
+      concepto: { type: "string", description: "Descripción breve de lo comprado" },
+      categoria: { type: "string", enum: CATEGORIAS_GASTO },
+      base: { type: "number" },
+      ivaPct: { type: "number", description: "Tipo de IVA: 21, 10, 4 o 0" },
+      cuotaIva: { type: "number" },
+      total: { type: "number" },
+      deducible: { type: "boolean" },
+      confianza: { type: "number" },
+    },
+    required: ["proveedor", "fecha", "categoria", "base", "ivaPct", "cuotaIva", "total", "deducible", "confianza"],
+  },
+};
+
+const herramientaPresupuesto: Anthropic.Tool = {
+  name: "crear_presupuesto",
+  description: "Crea una propuesta de presupuesto con partidas.",
+  input_schema: {
+    type: "object",
+    properties: {
+      titulo: { type: "string" },
+      nombreCliente: { type: "string", description: "Nombre del cliente si aparece en el mensaje" },
+      emailCliente: { type: "string" },
+      lineas: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            concepto: { type: "string" },
+            cantidad: { type: "number" },
+            precio: { type: "number" },
+          },
+          required: ["concepto", "cantidad", "precio"],
+        },
+      },
+      plazoDias: { type: "number", description: "Días estimados de trabajo" },
+      supuestos: { type: "string" },
+    },
+    required: ["titulo", "lineas", "supuestos"],
+  },
+};
+
+async function ejecutar(opts: {
+  tipo: "GASTO" | "PRESUPUESTO";
+  version: string;
+  system: string;
+  tool: Anthropic.Tool;
+  content: Anthropic.MessageParam["content"];
+  resumenEntrada: string;
+}) {
+  const inicio = Date.now();
+  try {
+    const resp = await cliente().messages.create({
+      model: MODELO,
+      max_tokens: 2000,
+      system: opts.system,
+      tools: [opts.tool],
+      tool_choice: { type: "tool", name: opts.tool.name },
+      messages: [{ role: "user", content: opts.content }],
+    });
+    const bloque = resp.content.find((b) => b.type === "tool_use") as Anthropic.ToolUseBlock | undefined;
+    if (!bloque) throw new Error("La IA no devolvió datos estructurados.");
+    const run = await db.aiRun.create({
+      data: {
+        tipo: opts.tipo,
+        versionPrompt: opts.version,
+        modelo: MODELO,
+        entrada: opts.resumenEntrada,
+        salida: JSON.stringify(bloque.input),
+        duracionMs: Date.now() - inicio,
+        tokensEntrada: resp.usage?.input_tokens ?? 0,
+        tokensSalida: resp.usage?.output_tokens ?? 0,
+      },
+    });
+    return { runId: run.id, datos: bloque.input as Record<string, any> };
+  } catch (e: any) {
+    await db.aiRun.create({
+      data: {
+        tipo: opts.tipo,
+        versionPrompt: opts.version,
+        modelo: MODELO,
+        entrada: opts.resumenEntrada,
+        salida: "",
+        duracionMs: Date.now() - inicio,
+        error: String(e?.message || e),
+      },
+    });
+    throw e;
+  }
+}
+
+export async function leerGasto(archivoBase64: string, mediaType: string, nombreArchivo: string) {
+  const esPdf = mediaType === "application/pdf";
+  const adjunto: any = esPdf
+    ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: archivoBase64 } }
+    : { type: "image", source: { type: "base64", media_type: mediaType, data: archivoBase64 } };
+
+  return ejecutar({
+    tipo: "GASTO",
+    version: VERSION_GASTO,
+    system: PROMPTS_GASTO[VERSION_GASTO],
+    tool: herramientaGasto,
+    content: [adjunto, { type: "text", text: "Extrae los datos de este gasto." }],
+    resumenEntrada: nombreArchivo,
+  });
+}
+
+export async function generarPresupuesto(mensajeCliente: string, catalogo: string, tarifaHora: number) {
+  const texto = `Tarifa por hora del freelance: ${tarifaHora} € (sin IVA).
+Catálogo de servicios y precios habituales:
+${catalogo || "(sin catálogo, usa la tarifa por hora)"}
+
+Mensaje del cliente:
+"""
+${mensajeCliente}
+"""`;
+  return ejecutar({
+    tipo: "PRESUPUESTO",
+    version: VERSION_PRESUPUESTO,
+    system: PROMPTS_PRESUPUESTO[VERSION_PRESUPUESTO],
+    tool: herramientaPresupuesto,
+    content: [{ type: "text", text: texto }],
+    resumenEntrada: mensajeCliente.slice(0, 500),
+  });
+}
+
+// Guarda lo que el usuario confirmó finalmente, para comparar con lo que propuso la IA.
+export async function guardarFinal(runId: number | null | undefined, final: unknown) {
+  if (!runId) return;
+  await db.aiRun.update({ where: { id: runId }, data: { final: JSON.stringify(final) } }).catch(() => {});
+}

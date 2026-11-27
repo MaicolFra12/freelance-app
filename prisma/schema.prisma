@@ -1,0 +1,242 @@
+// Esquema de datos de Faro. SQLite guarda todo en un único archivo local.
+// Los estados se guardan como texto porque SQLite no admite enums.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ── Cuentas ─────────────────────────────────────────────────
+// Cada usuario ve solo sus datos. El rol ADMIN gestiona cuentas, no datos ajenos.
+model Usuario {
+  id                    Int       @id @default(autoincrement())
+  nombre                String
+  email                 String    @unique
+  hashContrasena        String // scrypt con sal; nunca se guarda la contraseña
+  rol                   String    @default("USUARIO") // USUARIO | ADMIN
+  activo                Boolean   @default(true)
+  debeCambiarContrasena Boolean   @default(false) // tras una contraseña temporal del administrador
+  intentosFallidos      Int       @default(0)
+  bloqueadoHasta        DateTime?
+  ultimoAcceso          DateTime?
+  creadoEn              DateTime  @default(now())
+  sesiones              Sesion[]
+}
+
+model Sesion {
+  id        Int      @id @default(autoincrement())
+  tokenHash String   @unique // SHA-256 del token de la cookie: si se filtra la base de datos, no sirve para entrar
+  usuarioId Int
+  usuario   Usuario  @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  expiraEn  DateTime
+  creadaEn  DateTime @default(now())
+}
+
+// Lo que hace cada administrador queda anotado.
+model RegistroAdmin {
+  id         Int      @id @default(autoincrement())
+  adminId    Int
+  accion     String
+  objetivoId Int?
+  detalle    String   @default("")
+  creadoEn   DateTime @default(now())
+}
+
+// Datos fiscales del freelance (una fila por usuario)
+model Ajustes {
+  id                  Int     @id @default(autoincrement())
+  usuarioId           Int?    @unique
+  nombre              String  @default("")
+  nif                 String  @default("")
+  direccion           String  @default("")
+  email               String  @default("")
+  iban                String  @default("")
+  serieFactura        String  @default("F")
+  ivaPorDefecto       Float   @default(21)
+  irpfPorDefecto      Float   @default(15) // 7 % los tres primeros años de actividad
+  diasVencimiento     Int     @default(30)
+  tarifaHora          Float   @default(40)
+  servicios           String  @default("") // Catálogo libre que la IA usa como referencia de precios
+  // Situación fiscal para el modelo 130
+  retencion70         Boolean @default(false) // ≥ 70 % de los ingresos del año anterior con retención → no obligado al 130
+  rendimientoAnterior Float? // Rendimiento neto del año anterior (0 si empezaste este año); vacío = sin configurar
+}
+
+model Cliente {
+  id           Int           @id @default(autoincrement())
+  usuarioId    Int?
+  nombre       String
+  nif          String        @default("")
+  email        String        @default("")
+  direccion    String        @default("")
+  creadoEn     DateTime      @default(now())
+  proyectos    Proyecto[]
+  presupuestos Presupuesto[]
+  facturas     Factura[]
+
+  @@index([usuarioId])
+}
+
+model Proyecto {
+  id           Int           @id @default(autoincrement())
+  usuarioId    Int?
+  nombre       String
+  descripcion  String        @default("")
+  estado       String        @default("ACTIVO") // ACTIVO | PAUSADO | TERMINADO
+  fechaLimite  DateTime?
+  clienteId    Int?
+  cliente      Cliente?      @relation(fields: [clienteId], references: [id])
+  tareas       Tarea[]
+  presupuestos Presupuesto[]
+  facturas     Factura[]
+  gastos       Gasto[]
+  creadoEn     DateTime      @default(now())
+
+  @@index([usuarioId])
+}
+
+model Tarea {
+  id          Int       @id @default(autoincrement())
+  titulo      String
+  columna     String    @default("PENDIENTE") // PENDIENTE | EN_CURSO | REVISION | HECHO
+  orden       Int       @default(0)
+  fechaLimite DateTime?
+  proyectoId  Int
+  proyecto    Proyecto  @relation(fields: [proyectoId], references: [id], onDelete: Cascade)
+}
+
+model Presupuesto {
+  id          Int                @id @default(autoincrement())
+  usuarioId   Int?
+  numero      String
+  titulo      String
+  estado      String             @default("BORRADOR") // BORRADOR | ENVIADO | ACEPTADO | RECHAZADO | FACTURADO
+  fecha       DateTime           @default(now())
+  validoHasta DateTime?
+  notas       String             @default("")
+  iva         Float              @default(21)
+  irpf        Float              @default(15)
+  clienteId   Int
+  cliente     Cliente            @relation(fields: [clienteId], references: [id])
+  proyectoId  Int?
+  proyecto    Proyecto?          @relation(fields: [proyectoId], references: [id])
+  lineas      LineaPresupuesto[]
+  factura     Factura?
+  aiRunId     Int?
+  enviadoEn   DateTime?
+  aceptadoEn  DateTime?
+
+  @@unique([usuarioId, numero]) // la numeración es de cada usuario
+}
+
+model LineaPresupuesto {
+  id            Int         @id @default(autoincrement())
+  concepto      String
+  cantidad      Float
+  precio        Float
+  presupuestoId Int
+  presupuesto   Presupuesto @relation(fields: [presupuestoId], references: [id], onDelete: Cascade)
+}
+
+// Una factura emitida no se edita: así se respeta la numeración correlativa
+// y la inalterabilidad que exige la normativa (RD 1619/2012 y Verifactu).
+model Factura {
+  id              Int            @id @default(autoincrement())
+  usuarioId       Int?
+  numero          String
+  fecha           DateTime       @default(now())
+  vencimiento     DateTime
+  concepto        String
+  iva             Float
+  irpf            Float
+  base            Float
+  cuotaIva        Float
+  cuotaIrpf       Float
+  total           Float
+  estado          String         @default("EMITIDA") // EMITIDA | PAGADA
+  pagadaEn        DateTime?
+  emisorSnapshot  String // JSON con los datos fiscales del emisor en el momento de emitir
+  clienteSnapshot String // JSON con los datos fiscales del cliente en el momento de emitir
+  clienteId       Int
+  cliente         Cliente        @relation(fields: [clienteId], references: [id])
+  proyectoId      Int?
+  proyecto        Proyecto?      @relation(fields: [proyectoId], references: [id])
+  motivoExencion  String         @default("") // Obligatorio si el IVA es 0 %
+  presupuestoId   Int?           @unique
+  presupuesto     Presupuesto?   @relation(fields: [presupuestoId], references: [id])
+  lineas          LineaFactura[]
+
+  @@unique([usuarioId, numero]) // la numeración correlativa es de cada usuario
+}
+
+model LineaFactura {
+  id        Int     @id @default(autoincrement())
+  concepto  String
+  cantidad  Float
+  precio    Float
+  facturaId Int
+  factura   Factura @relation(fields: [facturaId], references: [id], onDelete: Cascade)
+}
+
+model Gasto {
+  id              Int       @id @default(autoincrement())
+  usuarioId       Int?
+  fecha           DateTime
+  proveedor       String
+  nifProveedor    String    @default("")
+  concepto        String    @default("")
+  categoria       String    @default("Otros")
+  base            Float
+  ivaPct          Float     @default(21)
+  cuotaIva        Float
+  total           Float
+  deducible       Boolean   @default(true) // ¿Cuenta como gasto de la actividad en el IRPF?
+  justificante    String    @default("FACTURA") // FACTURA (con tus datos) | TICKET (sin tus datos)
+  pctIvaDeducible Float     @default(100) // 100 normal · 50 turismos · 0 tickets sin tus datos o atenciones a clientes
+  archivo         String    @default("") // Ruta del ticket guardado en /uploads
+  proyectoId      Int?
+  proyecto        Proyecto? @relation(fields: [proyectoId], references: [id])
+  aiRunId         Int?
+  creadoEn        DateTime  @default(now())
+
+  @@index([usuarioId])
+}
+
+model Notificacion {
+  id        Int      @id @default(autoincrement())
+  usuarioId Int?
+  tipo      String // PAGO | VENCIDA | PROYECTO | TAREA | PRESUPUESTO
+  titulo    String
+  detalle   String   @default("")
+  enlace    String   @default("")
+  leida     Boolean  @default(false)
+  clave     String // Evita duplicar el mismo aviso (único por usuario)
+  creadaEn  DateTime @default(now())
+
+  @@unique([usuarioId, clave])
+}
+
+// Registro de cada llamada a la IA. Es la base de la sección de
+// iteraciones y pruebas del TFM: guarda lo que propuso la IA y lo que
+// el usuario acabó guardando, para medir la precisión campo a campo.
+model AiRun {
+  id            Int      @id @default(autoincrement())
+  usuarioId     Int?
+  tipo          String // GASTO | PRESUPUESTO
+  versionPrompt String
+  modelo        String
+  entrada       String // Resumen de la entrada (nombre de archivo o texto)
+  salida        String // JSON devuelto por la IA
+  final         String   @default("") // JSON que el usuario confirmó
+  duracionMs    Int
+  tokensEntrada Int      @default(0)
+  tokensSalida  Int      @default(0)
+  error         String   @default("")
+  creadoEn      DateTime @default(now())
+
+  @@index([usuarioId])
+}
